@@ -19,10 +19,10 @@ $SupportedImages = @($EnterpriseImage, $BaseImage)
 $DefaultImageTag = 'stable'
 $ImageRepository = 'docker.io/catchpoint'
 $MinimumCapabilityVersion = [version] '3.0.5'
+$MinimumWslVersion = [version] '2.9.3'
 $BrowserCapability = 'SYS_ADMIN'
 $NativeTimeoutSeconds = 60
 $ProcessPollMilliseconds = 200
-$MillisecondsPerSecond = 1000
 $LauncherExitCodeKey = 'LauncherExitCode'
 $ContainerIdFileFormat = 'catchpoint-{0}.cid'
 $WslExecutable = 'wsl.exe'
@@ -46,11 +46,13 @@ $Reasons = @{
     VirtualizationDisabled = 'VIRTUALIZATION_DISABLED'
     WslNotFound = 'WSL_NOT_FOUND'
     WslUnavailable = 'WSL_UNAVAILABLE'
+    WslVersionTooOld = 'WSL_VERSION_TOO_OLD'
     WslcNotFound = 'WSLC_NOT_FOUND'
     WslcVersionFailed = 'WSLC_VERSION_FAILED'
     ContainerExitStatus = 'CONTAINER_EXIT_STATUS'
     ContainerFailed = 'CONTAINER_FAILED'
     LauncherFailed = 'LAUNCHER_FAILED'
+    Interrupted = 'INTERRUPTED'
 }
 $Options = @{
     Separator = '--'
@@ -154,6 +156,7 @@ function Invoke-NativeProcess {
         [string[]] $ArgumentList,
         [switch] $Capture,
         [scriptblock] $OnPoll,
+        [switch] $Interruptible,
         [int] $TimeoutSeconds = $NativeTimeoutSeconds
     )
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
@@ -180,10 +183,18 @@ function Invoke-NativeProcess {
             # Drain both streams concurrently to avoid pipe-buffer deadlocks.
             $stdoutTask = $process.StandardOutput.ReadToEndAsync()
             $stderrTask = $process.StandardError.ReadToEndAsync()
-            if (-not $process.WaitForExit($TimeoutSeconds * $MillisecondsPerSecond)) {
-                $process.Kill()
-                $process.WaitForExit()
-                throw "Timed out after $TimeoutSeconds seconds."
+            $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+            while (-not $process.WaitForExit($ProcessPollMilliseconds)) {
+                if ($Interruptible -and [CatchpointInterrupt]::Requested) {
+                    $process.Kill()
+                    $process.WaitForExit()
+                    Stop-Launcher $ExitCodes.Interrupted $Reasons.Interrupted 'Interrupted by Ctrl+C.'
+                }
+                if ([DateTime]::UtcNow -ge $deadline) {
+                    $process.Kill()
+                    $process.WaitForExit()
+                    throw "Timed out after $TimeoutSeconds seconds."
+                }
             }
             $stdout = $stdoutTask.GetAwaiter().GetResult().Replace([string][char]0, '').Trim()
             $stderr = $stderrTask.GetAwaiter().GetResult().Replace([string][char]0, '').Trim()
@@ -260,6 +271,12 @@ function Test-BrowserCapability {
     return $false
 }
 
+function Assert-NotInterrupted {
+    if ([CatchpointInterrupt]::Requested) {
+        Stop-Launcher $ExitCodes.Interrupted $Reasons.Interrupted 'Interrupted by Ctrl+C.'
+    }
+}
+
 function Test-DetachedRun {
     param([string[]] $Arguments)
     return @($Arguments | Where-Object { $_ -ceq $Options.ShortDetach -or $_ -ceq $Options.Detach }).Count -gt 0
@@ -281,9 +298,10 @@ function Test-NativePrecheck {
         [switch] $RequireVersion
     )
     try {
-        $result = Invoke-NativeProcess -FilePath $FilePath -ArgumentList $ArgumentList -Capture
+        $result = Invoke-NativeProcess -FilePath $FilePath -ArgumentList $ArgumentList -Capture -Interruptible
     }
     catch {
+        if ([CatchpointInterrupt]::Requested) { throw }
         Stop-Launcher $ExitCode $Reason "$Advice $($_.Exception.Message)"
     }
     $command = ([System.IO.Path]::GetFileName($FilePath)) + ' ' + ($ArgumentList -join ' ')
@@ -376,7 +394,16 @@ function Assert-Virtualization {
 function Get-WslcRuntime {
     Write-Host 'Checking WSL installation...'
     $wslPath = Get-RequiredExecutable $WslExecutable $ExitCodes.WslUnavailable $Reasons.WslNotFound $WslAdvice
-    [void] (Test-NativePrecheck -FilePath $wslPath -ArgumentList @($Commands.WslVersion) -ExitCode $ExitCodes.WslUnavailable -Reason $Reasons.WslUnavailable -Advice $WslAdvice -RequireVersion)
+    $wslOutput = Test-NativePrecheck -FilePath $wslPath -ArgumentList @($Commands.WslVersion) -ExitCode $ExitCodes.WslUnavailable -Reason $Reasons.WslUnavailable -Advice $WslAdvice -RequireVersion
+    # The first version in the output is the WSL package version; later lines are kernel, WSLg, etc.
+    $wslMatch = [regex]::Match($wslOutput, $Patterns.SemanticVersion)
+    if (-not $wslMatch.Success) {
+        Stop-Launcher $ExitCodes.WslUnavailable $Reasons.WslUnavailable "'wsl $($Commands.WslVersion)' did not include a recognizable semantic version. $WslAdvice"
+    }
+    $wslVersion = [version] $wslMatch.Groups['version'].Value
+    if ($wslVersion -lt $MinimumWslVersion) {
+        Stop-Launcher $ExitCodes.WslUnavailable $Reasons.WslVersionTooOld "WSL $wslVersion is installed but WSL $MinimumWslVersion or later is required for wslc. $WslAdvice"
+    }
 
     Write-Host 'Checking WSLC version...'
     $wslcPath = Get-RequiredExecutable $WslcExecutable $ExitCodes.WslcUnavailable $Reasons.WslcNotFound $WslcAdvice
@@ -429,20 +456,13 @@ public static class CatchpointInterrupt
 function Invoke-Container {
     param([string] $WslcPath, [string] $ImageReference, [string[]] $RuntimeArguments)
     $detached = Test-DetachedRun -Arguments $RuntimeArguments
-    Register-InterruptHandlerType
     $cidFile = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), ($ContainerIdFileFormat -f [guid]::NewGuid().ToString('N')))
     $containerState = [pscustomobject]@{ Id = $null; KillAttempted = $false }
     # Forward runtime options unchanged before the selected image. The image
     # remains the final argument; its entrypoint receives no appended arguments.
     $runArguments = @($Commands.Run, $Options.Remove, $Options.ContainerIdFile, $cidFile) + $RuntimeArguments + @($ImageReference)
     Write-Host "Starting $ImageReference..."
-    [CatchpointInterrupt]::Reset()
-    $cancelHandler = [System.Delegate]::CreateDelegate(
-        [System.ConsoleCancelEventHandler],
-        [CatchpointInterrupt].GetMethod('OnCancel')
-    )
     try {
-        [Console]::add_CancelKeyPress($cancelHandler)
         $runExitCode = Invoke-NativeProcess -FilePath $WslcPath -ArgumentList $runArguments -OnPoll {
             Update-ContainerId -CidFile $cidFile -State $containerState
             if ([CatchpointInterrupt]::Requested) {
@@ -458,7 +478,6 @@ function Invoke-Container {
         if ([CatchpointInterrupt]::Requested -or (-not $detached -and (Test-ContainerRunning -WslcPath $WslcPath -State $containerState))) {
             Stop-StartedContainer -WslcPath $WslcPath -CidFile $cidFile -State $containerState
         }
-        [Console]::remove_CancelKeyPress($cancelHandler)
         if ([System.IO.File]::Exists($cidFile)) { [System.IO.File]::Delete($cidFile) }
     }
     if ([CatchpointInterrupt]::Requested -or $containerState.KillAttempted) { return $ExitCodes.Interrupted }
@@ -473,6 +492,7 @@ function Invoke-Container {
     return $runExitCode
 }
 
+$cancelHandler = $null
 try {
     $parsed = Read-LauncherArguments -Arguments $launcherArguments
     if ($parsed.HelpRequested) {
@@ -482,8 +502,19 @@ try {
     Assert-ValidArguments -Image $parsed.Image -Tag $parsed.Tag -RuntimeArguments $parsed.RuntimeArguments
     $runtimeArguments = @($parsed.RuntimeArguments)
 
+    # Installed for the whole run so Ctrl+C during prechecks also exits 130 instead of ending the script silently.
+    Register-InterruptHandlerType
+    [CatchpointInterrupt]::Reset()
+    $cancelHandler = [System.Delegate]::CreateDelegate(
+        [System.ConsoleCancelEventHandler],
+        [CatchpointInterrupt].GetMethod('OnCancel')
+    )
+    [Console]::add_CancelKeyPress($cancelHandler)
+
     Assert-Virtualization
+    Assert-NotInterrupted
     $wslc = Get-WslcRuntime
+    Assert-NotInterrupted
     if ($wslc.Version -lt $MinimumCapabilityVersion) {
         Write-Warning "wslc $($wslc.Version) does not support adding capabilities; any $($Options.AddCapability) options will be ignored."
         $runtimeArguments = @(Remove-CapabilityArguments -Arguments $runtimeArguments)
@@ -505,4 +536,7 @@ catch {
         [Console]::Error.WriteLine("[$($Reasons.LauncherFailed)] $($_.Exception.Message)")
     }
     exit $failureExitCode
+}
+finally {
+    if ($cancelHandler) { [Console]::remove_CancelKeyPress($cancelHandler) }
 }
